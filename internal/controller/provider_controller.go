@@ -45,6 +45,7 @@ import (
 // Condition reasons surfaced on the ArgoCD resource status.
 const (
 	reasonReconciling               = "Reconciling"
+	reasonStalled                   = "Stalled"
 	reasonInvalidVersion            = "InvalidVersion"
 	reasonInvalidExposure           = "InvalidExposure"
 	reasonEndpointPending           = "EndpointPending"
@@ -118,15 +119,14 @@ func (r *ArgoCDReconciler) CreateOrUpdate(ctx context.Context, obj *apiv1alpha1.
 		return ctrl.Result{}, err
 	}
 
-	ready, message, err := provisioner.Ready(ctx)
+	readiness, message, err := provisioner.Ready(ctx)
 	if err != nil {
 		log.Error(err, "failed to check readiness")
 		argocd.StatusFailed(obj, reasonReadinessCheckFailed, err.Error())
 		return ctrl.Result{}, err
 	}
-	if !ready {
-		serviceprovider.StatusProgressing(obj, reasonReconciling, message)
-		return ctrl.Result{RequeueAfter: requeueInterval}, nil
+	if result, waiting := waitForInstall(obj, readiness, message); waiting {
+		return result, nil
 	}
 
 	// Exposure is optional. Without it there is no external endpoint to wait
@@ -140,6 +140,23 @@ func (r *ArgoCDReconciler) CreateOrUpdate(ctx context.Context, obj *apiv1alpha1.
 	// Exposure was requested: publish the endpoint and mark Ready only once it
 	// is actually reachable.
 	return r.reconcileEndpoint(ctx, provisioner, obj)
+}
+
+// waitForInstall sets the status of the ArgoCD object while its HelmRelease isn't ready and reports
+// whether CreateOrUpdate has to stop here, with the result to return.
+func waitForInstall(obj *apiv1alpha1.ArgoCD, readiness argocd.Readiness, message string) (ctrl.Result, bool) {
+	switch readiness {
+	case argocd.ReadinessStalled:
+		// Flux has stopped retrying, so polling won't change anything. A spec change of the ArgoCD
+		// object triggers a reconcile; otherwise the runtime's default requeue checks again.
+		serviceprovider.StatusProgressing(obj, reasonStalled, message)
+		return ctrl.Result{}, true
+	case argocd.ReadinessPending:
+		serviceprovider.StatusProgressing(obj, reasonReconciling, message)
+		return ctrl.Result{RequeueAfter: requeueInterval}, true
+	default:
+		return ctrl.Result{}, false
+	}
 }
 
 // reconcileEndpoint resolves the requested external endpoint. Once the

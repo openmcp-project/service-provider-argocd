@@ -3,6 +3,7 @@ package argocd
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -200,19 +201,87 @@ func (p *Provisioner) removeReloaderResources(ctx context.Context) error {
 	return nil
 }
 
-// Ready reports whether the HelmRelease has reached its Ready condition, which
-// signals that ArgoCD has been successfully installed on the MCP.
-func (p *Provisioner) Ready(ctx context.Context) (bool, string, error) {
+// Readiness is the state of the ArgoCD HelmRelease as reported by Ready.
+type Readiness string
+
+const (
+	// ReadinessPending means Flux is still working on the HelmRelease.
+	ReadinessPending Readiness = "Pending"
+	// ReadinessReady means ArgoCD has been installed on the MCP for the current spec.
+	ReadinessReady Readiness = "Ready"
+	// ReadinessStalled means Flux has stopped retrying; the HelmRelease won't become ready without a change.
+	ReadinessStalled Readiness = "Stalled"
+)
+
+// Ready reports the state of the OCIRepository and the HelmRelease, which
+// signals whether ArgoCD has been successfully installed on the MCP.
+//
+// The chart version is set on the OCIRepository, so a version change doesn't
+// change the HelmRelease's generation, and its Ready or Stalled condition can
+// still belong to the previous chart. helm-controller records the digest of the
+// artifact it last attempted; until that matches the OCIRepository's current
+// artifact, the HelmRelease counts as pending. The OCIRepository's artifact
+// itself belongs to the previous spec until source-controller has reconciled
+// the current generation (right after Install set a new tag), so the
+// HelmRelease only counts once the OCIRepository is ready.
+func (p *Provisioner) Ready(ctx context.Context) (Readiness, string, error) {
 	hr := &helmv2.HelmRelease{}
 	key := client.ObjectKey{Name: helmReleaseName, Namespace: p.tenantNamespace}
 	if err := p.platformClient.Get(ctx, key, hr); err != nil {
-		return false, "", fmt.Errorf("getting HelmRelease: %w", err)
+		return ReadinessPending, "", fmt.Errorf("getting HelmRelease: %w", err)
 	}
 
-	if cond := conditions.Get(hr, fluxmeta.ReadyCondition); cond != nil {
-		return cond.Status == metav1.ConditionTrue, cond.Message, nil
+	repo := &sourcev1.OCIRepository{}
+	err := p.platformClient.Get(ctx, client.ObjectKey{Name: ociRepositoryName, Namespace: p.tenantNamespace}, repo)
+	if apierrors.IsNotFound(err) {
+		// Install creates it on every reconcile, so this only happens while it is being recreated.
+		return ReadinessPending, "Waiting for the OCIRepository to be created", nil
 	}
-	return false, "HelmRelease has not reported readiness yet", nil
+	if err != nil {
+		return ReadinessPending, "", fmt.Errorf("getting OCIRepository: %w", err)
+	}
+	if readiness, message := fluxReadiness(repo, "OCIRepository"); readiness != ReadinessReady {
+		return readiness, message, nil
+	}
+
+	readiness, message := fluxReadiness(hr, "HelmRelease")
+	if readiness == ReadinessPending {
+		return readiness, message, nil
+	}
+	// Without an artifact there is nothing newer to catch up to, so the HelmRelease's own state stands.
+	if repo.Status.Artifact != nil && hr.Status.LastAttemptedRevisionDigest != artifactDigest(repo.Status.Artifact.Revision) {
+		return ReadinessPending, "Waiting for Flux to apply the current chart", nil
+	}
+	return readiness, message, nil
+}
+
+// fluxReadiness maps a Flux object's conditions to a Readiness. Flux stamps the
+// generation it reconciled on each condition, so a Ready condition of an older
+// generation belongs to the previous spec and counts as pending.
+func fluxReadiness(obj conditions.Getter, kind string) (Readiness, string) {
+	ready := conditions.Get(obj, fluxmeta.ReadyCondition)
+	switch {
+	case ready == nil:
+		return ReadinessPending, kind + " has not reported readiness yet"
+	case ready.ObservedGeneration != obj.GetGeneration():
+		return ReadinessPending, "Waiting for Flux to reconcile the latest " + kind + " changes"
+	case ready.Status == metav1.ConditionTrue:
+		return ReadinessReady, ready.Message
+	case conditions.IsStalled(obj):
+		return ReadinessStalled, conditions.GetMessage(obj, fluxmeta.StalledCondition)
+	default:
+		return ReadinessPending, ready.Message
+	}
+}
+
+// artifactDigest returns the digest part of an OCIRepository artifact revision,
+// which is either "<tag>@<digest>" or "<digest>". helm-controller stores the same
+// value as lastAttemptedRevisionDigest.
+func artifactDigest(revision string) string {
+	if _, digest, found := strings.Cut(revision, "@"); found {
+		return digest
+	}
+	return revision
 }
 
 // Uninstall deletes the Flux resources. Deleting the HelmRelease triggers Flux

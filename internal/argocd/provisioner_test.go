@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 
+	helmv2 "github.com/fluxcd/helm-controller/api/v2"
+	fluxmeta "github.com/fluxcd/pkg/apis/meta"
 	sourcev1 "github.com/fluxcd/source-controller/api/v1"
 
 	corev1 "k8s.io/api/core/v1"
@@ -700,5 +702,193 @@ func TestCountUserArgoCDResources_NoResources(t *testing.T) {
 	}
 	if n != 0 {
 		t.Fatalf("expected 0 resources, got %d", n)
+	}
+}
+
+func TestProvisionerReady(t *testing.T) {
+	const (
+		currentRevision = "9.1.0@sha256:current"
+		currentDigest   = "sha256:current"
+		previousDigest  = "sha256:previous"
+	)
+	readyConditions := []metav1.Condition{{Type: fluxmeta.ReadyCondition, Status: metav1.ConditionTrue}}
+	stalledConditions := []metav1.Condition{
+		{Type: fluxmeta.ReadyCondition, Status: metav1.ConditionFalse, Message: "install failed"},
+		{Type: fluxmeta.StalledCondition, Status: metav1.ConditionTrue, Message: "install retries exhausted"},
+	}
+	tests := []struct {
+		name        string
+		generation  int64
+		conditions  []metav1.Condition
+		hrDigest    string
+		ociRevision string // empty: OCIRepository without an artifact
+		noOCIRepo   bool
+		ociGen      int64
+		ociConds    []metav1.Condition // nil: Ready=True for generation 0
+		want        Readiness
+		wantMessage string
+	}{
+		{
+			name:        "no conditions",
+			want:        ReadinessPending,
+			wantMessage: "HelmRelease has not reported readiness yet",
+		},
+		{
+			name:        "ready",
+			conditions:  readyConditions,
+			hrDigest:    currentDigest,
+			ociRevision: currentRevision,
+			want:        ReadinessReady,
+		},
+		{
+			name:        "not ready carries message",
+			conditions:  []metav1.Condition{{Type: fluxmeta.ReadyCondition, Status: metav1.ConditionFalse, Message: "install failed"}},
+			want:        ReadinessPending,
+			wantMessage: "install failed",
+		},
+		{
+			name:        "stalled carries stalled message",
+			conditions:  stalledConditions,
+			hrDigest:    currentDigest,
+			ociRevision: currentRevision,
+			want:        ReadinessStalled,
+			wantMessage: "install retries exhausted",
+		},
+		{
+			name:        "ready of an older generation",
+			generation:  2,
+			conditions:  []metav1.Condition{{Type: fluxmeta.ReadyCondition, Status: metav1.ConditionTrue, ObservedGeneration: 1}},
+			want:        ReadinessPending,
+			wantMessage: "Waiting for Flux to reconcile the latest HelmRelease changes",
+		},
+		{
+			name:       "stalled of an older generation",
+			generation: 2,
+			conditions: []metav1.Condition{
+				{Type: fluxmeta.ReadyCondition, Status: metav1.ConditionFalse, ObservedGeneration: 1},
+				{Type: fluxmeta.StalledCondition, Status: metav1.ConditionTrue, ObservedGeneration: 1},
+			},
+			want:        ReadinessPending,
+			wantMessage: "Waiting for Flux to reconcile the latest HelmRelease changes",
+		},
+		{
+			name:        "ready for the previous chart",
+			conditions:  readyConditions,
+			hrDigest:    previousDigest,
+			ociRevision: currentRevision,
+			want:        ReadinessPending,
+			wantMessage: "Waiting for Flux to apply the current chart",
+		},
+		{
+			name:        "stalled on the previous chart",
+			conditions:  stalledConditions,
+			hrDigest:    previousDigest,
+			ociRevision: currentRevision,
+			want:        ReadinessPending,
+			wantMessage: "Waiting for Flux to apply the current chart",
+		},
+		{
+			name:        "stalled without an artifact keeps the verdict",
+			conditions:  stalledConditions,
+			want:        ReadinessStalled,
+			wantMessage: "install retries exhausted",
+		},
+		{
+			name:        "ready without an OCIRepository",
+			conditions:  readyConditions,
+			hrDigest:    currentDigest,
+			noOCIRepo:   true,
+			want:        ReadinessPending,
+			wantMessage: "Waiting for the OCIRepository to be created",
+		},
+		{
+			name:        "ready for the artifact of an OCIRepository of an older generation",
+			conditions:  readyConditions,
+			hrDigest:    previousDigest,
+			ociRevision: "9.0.0@" + previousDigest,
+			ociGen:      2,
+			ociConds:    []metav1.Condition{{Type: fluxmeta.ReadyCondition, Status: metav1.ConditionTrue, ObservedGeneration: 1}},
+			want:        ReadinessPending,
+			wantMessage: "Waiting for Flux to reconcile the latest OCIRepository changes",
+		},
+		{
+			name:        "OCIRepository without conditions",
+			conditions:  readyConditions,
+			ociConds:    []metav1.Condition{},
+			want:        ReadinessPending,
+			wantMessage: "OCIRepository has not reported readiness yet",
+		},
+		{
+			name:        "OCIRepository not ready carries its message",
+			conditions:  readyConditions,
+			hrDigest:    currentDigest,
+			ociRevision: currentRevision,
+			ociConds:    []metav1.Condition{{Type: fluxmeta.ReadyCondition, Status: metav1.ConditionFalse, Message: "pull failed"}},
+			want:        ReadinessPending,
+			wantMessage: "pull failed",
+		},
+		{
+			name:        "stalled OCIRepository",
+			conditions:  readyConditions,
+			hrDigest:    currentDigest,
+			ociRevision: currentRevision,
+			ociConds: []metav1.Condition{
+				{Type: fluxmeta.ReadyCondition, Status: metav1.ConditionFalse, Message: "invalid ref"},
+				{Type: fluxmeta.StalledCondition, Status: metav1.ConditionTrue, Message: "invalid tag"},
+			},
+			want:        ReadinessStalled,
+			wantMessage: "invalid tag",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			scheme := newScheme(t)
+			if err := helmv2.AddToScheme(scheme); err != nil {
+				t.Fatalf("add helmv2: %v", err)
+			}
+			objs := []client.Object{&helmv2.HelmRelease{
+				ObjectMeta: metav1.ObjectMeta{Name: helmReleaseName, Namespace: testTenantNS, Generation: tc.generation},
+				Status:     helmv2.HelmReleaseStatus{Conditions: tc.conditions, LastAttemptedRevisionDigest: tc.hrDigest},
+			}}
+			if !tc.noOCIRepo {
+				repo := &sourcev1.OCIRepository{
+					ObjectMeta: metav1.ObjectMeta{Name: ociRepositoryName, Namespace: testTenantNS, Generation: tc.ociGen},
+					Status:     sourcev1.OCIRepositoryStatus{Conditions: tc.ociConds},
+				}
+				if tc.ociConds == nil {
+					repo.Status.Conditions = readyConditions
+				}
+				if tc.ociRevision != "" {
+					repo.Status.Artifact = &fluxmeta.Artifact{Revision: tc.ociRevision}
+				}
+				objs = append(objs, repo)
+			}
+			p := NewProvisioner(ProvisionerConfig{
+				PlatformClient:  fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).Build(),
+				TenantNamespace: testTenantNS,
+			})
+
+			got, message, err := p.Ready(context.Background())
+			if err != nil {
+				t.Fatalf("Ready: %v", err)
+			}
+			if got != tc.want {
+				t.Errorf("readiness: got %q, want %q", got, tc.want)
+			}
+			if message != tc.wantMessage {
+				t.Errorf("message: got %q, want %q", message, tc.wantMessage)
+			}
+		})
+	}
+}
+
+func TestArtifactDigest(t *testing.T) {
+	for revision, want := range map[string]string{
+		"9.1.0@sha256:abc": "sha256:abc",
+		"sha256:abc":       "sha256:abc",
+	} {
+		if got := artifactDigest(revision); got != want {
+			t.Errorf("artifactDigest(%q): got %q, want %q", revision, got, want)
+		}
 	}
 }
