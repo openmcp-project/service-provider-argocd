@@ -30,7 +30,7 @@ func TestMain(m *testing.M) {
 		Operator: setup.OpenMCPOperatorSetup{
 			Name: "openmcp-operator",
 			// renovate: datasource=docker depName=ghcr.io/openmcp-project/images/openmcp-operator
-			Image:        "ghcr.io/openmcp-project/images/openmcp-operator:v1.4.6",
+			Image:        "ghcr.io/openmcp-project/images/openmcp-operator:v1.5.0",
 			Environment:  "debug",
 			PlatformName: "platform",
 			// The operator Deployment's own readiness wait (inside
