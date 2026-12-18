@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 
+	helmv2 "github.com/fluxcd/helm-controller/api/v2"
+	fluxmeta "github.com/fluxcd/pkg/apis/meta"
 	sourcev1 "github.com/fluxcd/source-controller/api/v1"
 
 	corev1 "k8s.io/api/core/v1"
@@ -700,5 +702,315 @@ func TestCountUserArgoCDResources_NoResources(t *testing.T) {
 	}
 	if n != 0 {
 		t.Fatalf("expected 0 resources, got %d", n)
+	}
+}
+
+func TestProvisionerReady(t *testing.T) {
+	const (
+		currentRevision = "9.1.0@sha256:current"
+		currentDigest   = "sha256:current"
+		previousDigest  = "sha256:previous"
+	)
+	readyConditions := []metav1.Condition{{Type: fluxmeta.ReadyCondition, Status: metav1.ConditionTrue}}
+	stalledConditions := []metav1.Condition{
+		{Type: fluxmeta.ReadyCondition, Status: metav1.ConditionFalse, Message: "install failed"},
+		{Type: fluxmeta.StalledCondition, Status: metav1.ConditionTrue, Message: "install retries exhausted"},
+	}
+	// The condition sets below are what Flux leaves on the objects. A failure without stalling keeps
+	// Reconciling=True; only Ready tells busy (Unknown) from failed (False).
+	hrInstallFailedConditions := []metav1.Condition{
+		{Type: fluxmeta.ReadyCondition, Status: metav1.ConditionFalse, Reason: helmv2.InstallFailedReason, Message: "install failed"},
+		{Type: fluxmeta.ReconcilingCondition, Status: metav1.ConditionTrue, Reason: fluxmeta.ProgressingWithRetryReason},
+	}
+	hrRESTClientErrorConditions := []metav1.Condition{
+		{Type: fluxmeta.ReadyCondition, Status: metav1.ConditionFalse, Reason: "RESTClientError", Message: "failed to get kubeconfig"},
+		{Type: fluxmeta.ReconcilingCondition, Status: metav1.ConditionTrue, Reason: fluxmeta.ProgressingReason, Message: "Fulfilling prerequisites"},
+	}
+	hrBusyConditions := []metav1.Condition{
+		{Type: fluxmeta.ReadyCondition, Status: metav1.ConditionUnknown, Reason: fluxmeta.ProgressingReason, Message: "Running 'upgrade' action"},
+		{Type: fluxmeta.ReconcilingCondition, Status: metav1.ConditionTrue, Reason: fluxmeta.ProgressingReason},
+	}
+	ociFetchFailedConditions := []metav1.Condition{
+		{Type: fluxmeta.ReadyCondition, Status: metav1.ConditionFalse, Reason: sourcev1.ReadOperationFailedReason, Message: "tag not found"},
+		{Type: sourcev1.FetchFailedCondition, Status: metav1.ConditionTrue, Reason: sourcev1.ReadOperationFailedReason},
+		{Type: fluxmeta.ReconcilingCondition, Status: metav1.ConditionTrue, Reason: fluxmeta.ProgressingWithRetryReason},
+	}
+	tests := []struct {
+		name        string
+		generation  int64
+		conditions  []metav1.Condition
+		hrDigest    string
+		ociRevision string // empty: OCIRepository without an artifact
+		noOCIRepo   bool
+		ociGen      int64
+		ociConds    []metav1.Condition // nil: Ready=True for generation 0
+		want        Readiness
+		wantMessage string
+		wantWorking bool
+	}{
+		{
+			name:        "no conditions",
+			want:        ReadinessPending,
+			wantMessage: "HelmRelease has not reported readiness yet",
+			wantWorking: true,
+		},
+		{
+			name:        "ready",
+			conditions:  readyConditions,
+			hrDigest:    currentDigest,
+			ociRevision: currentRevision,
+			want:        ReadinessReady,
+		},
+		{
+			// helm-controller may have failed on the current chart before recording its digest.
+			name:        "failure with the previous chart's digest is not working",
+			conditions:  hrRESTClientErrorConditions,
+			hrDigest:    previousDigest,
+			ociRevision: currentRevision,
+			want:        ReadinessPending,
+			wantMessage: "failed to get kubeconfig",
+			wantWorking: false,
+		},
+		{
+			name:        "stalled carries stalled message",
+			conditions:  stalledConditions,
+			hrDigest:    currentDigest,
+			ociRevision: currentRevision,
+			want:        ReadinessStalled,
+			wantMessage: "install retries exhausted",
+		},
+		{
+			// helm-controller after an install failure with retries left: Reconciling stays True.
+			name:        "helm release install failure keeps reconciling but is not working",
+			conditions:  hrInstallFailedConditions,
+			hrDigest:    currentDigest,
+			ociRevision: currentRevision,
+			want:        ReadinessPending,
+			wantMessage: "install failed",
+			wantWorking: false,
+		},
+		{
+			// helm-controller's end state after a prerequisite failure: it marks Reconciling at the start of
+			// the reconcile and doesn't remove it when it fails.
+			name:        "helm release client error keeps reconciling but is not working",
+			conditions:  hrRESTClientErrorConditions,
+			hrDigest:    currentDigest,
+			ociRevision: currentRevision,
+			want:        ReadinessPending,
+			wantMessage: "failed to get kubeconfig",
+			wantWorking: false,
+		},
+		{
+			name:        "helm release running an action is working",
+			conditions:  hrBusyConditions,
+			hrDigest:    currentDigest,
+			ociRevision: currentRevision,
+			want:        ReadinessPending,
+			wantMessage: "Running 'upgrade' action",
+			wantWorking: true,
+		},
+		{
+			name:        "ready of an older generation",
+			generation:  2,
+			conditions:  []metav1.Condition{{Type: fluxmeta.ReadyCondition, Status: metav1.ConditionTrue, ObservedGeneration: 1}},
+			want:        ReadinessPending,
+			wantMessage: "Waiting for Flux to reconcile the latest HelmRelease changes",
+			wantWorking: true,
+		},
+		{
+			name:       "stalled of an older generation",
+			generation: 2,
+			conditions: []metav1.Condition{
+				{Type: fluxmeta.ReadyCondition, Status: metav1.ConditionFalse, ObservedGeneration: 1},
+				{Type: fluxmeta.StalledCondition, Status: metav1.ConditionTrue, ObservedGeneration: 1},
+			},
+			want:        ReadinessPending,
+			wantMessage: "Waiting for Flux to reconcile the latest HelmRelease changes",
+			wantWorking: true,
+		},
+		{
+			name:        "ready for the previous chart",
+			conditions:  readyConditions,
+			hrDigest:    previousDigest,
+			ociRevision: currentRevision,
+			want:        ReadinessPending,
+			wantMessage: "Waiting for Flux to apply the current chart",
+			wantWorking: true,
+		},
+		{
+			name:        "stalled on the previous chart carries the Ready message",
+			conditions:  stalledConditions,
+			hrDigest:    previousDigest,
+			ociRevision: currentRevision,
+			want:        ReadinessPending,
+			wantMessage: "Waiting for Flux to apply the current chart: install failed",
+			wantWorking: true,
+		},
+		{
+			name:        "stalled before any attempt",
+			conditions:  stalledConditions,
+			hrDigest:    "",
+			ociRevision: currentRevision,
+			want:        ReadinessStalled,
+			wantMessage: "install retries exhausted",
+		},
+		{
+			name:        "ready for a non-semver tag",
+			conditions:  readyConditions,
+			hrDigest:    "latest@" + currentDigest,
+			ociRevision: "latest@" + currentDigest,
+			want:        ReadinessReady,
+		},
+		{
+			name:        "ready for the previous chart of a non-semver tag",
+			conditions:  readyConditions,
+			hrDigest:    "latest@" + previousDigest,
+			ociRevision: "latest@" + currentDigest,
+			want:        ReadinessPending,
+			wantMessage: "Waiting for Flux to apply the current chart",
+			wantWorking: true,
+		},
+		{
+			name:        "stalled without an artifact keeps the verdict",
+			conditions:  stalledConditions,
+			want:        ReadinessStalled,
+			wantMessage: "install retries exhausted",
+		},
+		{
+			name:        "ready without an OCIRepository",
+			conditions:  readyConditions,
+			hrDigest:    currentDigest,
+			noOCIRepo:   true,
+			want:        ReadinessPending,
+			wantMessage: "Waiting for the OCIRepository to be created",
+			wantWorking: true,
+		},
+		{
+			name:        "ready for the artifact of an OCIRepository of an older generation",
+			conditions:  readyConditions,
+			hrDigest:    previousDigest,
+			ociRevision: "9.0.0@" + previousDigest,
+			ociGen:      2,
+			ociConds:    []metav1.Condition{{Type: fluxmeta.ReadyCondition, Status: metav1.ConditionTrue, ObservedGeneration: 1}},
+			want:        ReadinessPending,
+			wantMessage: "Waiting for Flux to reconcile the latest OCIRepository changes",
+			wantWorking: true,
+		},
+		{
+			name:        "OCIRepository without conditions",
+			conditions:  readyConditions,
+			ociConds:    []metav1.Condition{},
+			want:        ReadinessPending,
+			wantMessage: "OCIRepository has not reported readiness yet",
+			wantWorking: true,
+		},
+		{
+			// A typo'd chart version: source-controller can't fetch the tag and keeps Reconciling=True.
+			name:        "OCIRepository fetch failure keeps reconciling but is not working",
+			conditions:  readyConditions,
+			hrDigest:    currentDigest,
+			ociRevision: currentRevision,
+			ociConds:    ociFetchFailedConditions,
+			want:        ReadinessPending,
+			wantMessage: "tag not found",
+			wantWorking: false,
+		},
+		{
+			name:        "OCIRepository running an action is working",
+			conditions:  readyConditions,
+			hrDigest:    currentDigest,
+			ociRevision: currentRevision,
+			ociConds: []metav1.Condition{
+				{Type: fluxmeta.ReadyCondition, Status: metav1.ConditionUnknown, Reason: fluxmeta.ProgressingReason, Message: "building artifact"},
+				{Type: fluxmeta.ReconcilingCondition, Status: metav1.ConditionTrue, Reason: fluxmeta.ProgressingReason},
+			},
+			want:        ReadinessPending,
+			wantMessage: "building artifact",
+			wantWorking: true,
+		},
+		{
+			name:        "stalled OCIRepository",
+			conditions:  readyConditions,
+			hrDigest:    currentDigest,
+			ociRevision: currentRevision,
+			ociConds: []metav1.Condition{
+				{Type: fluxmeta.ReadyCondition, Status: metav1.ConditionFalse, Message: "invalid ref"},
+				{Type: fluxmeta.StalledCondition, Status: metav1.ConditionTrue, Message: "invalid tag"},
+			},
+			want:        ReadinessStalled,
+			wantMessage: "invalid tag",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			scheme := newScheme(t)
+			if err := helmv2.AddToScheme(scheme); err != nil {
+				t.Fatalf("add helmv2: %v", err)
+			}
+			objs := []client.Object{&helmv2.HelmRelease{
+				ObjectMeta: metav1.ObjectMeta{Name: helmReleaseName, Namespace: testTenantNS, Generation: tc.generation},
+				Status:     helmv2.HelmReleaseStatus{Conditions: tc.conditions, LastAttemptedRevisionDigest: tc.hrDigest},
+			}}
+			if !tc.noOCIRepo {
+				repo := &sourcev1.OCIRepository{
+					ObjectMeta: metav1.ObjectMeta{Name: ociRepositoryName, Namespace: testTenantNS, Generation: tc.ociGen},
+					Status:     sourcev1.OCIRepositoryStatus{Conditions: tc.ociConds},
+				}
+				if tc.ociConds == nil {
+					repo.Status.Conditions = readyConditions
+				}
+				if tc.ociRevision != "" {
+					repo.Status.Artifact = &fluxmeta.Artifact{Revision: tc.ociRevision}
+				}
+				objs = append(objs, repo)
+			}
+			p := NewProvisioner(ProvisionerConfig{
+				PlatformClient:  fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).Build(),
+				TenantNamespace: testTenantNS,
+			})
+
+			got, message, working, err := p.Ready(context.Background())
+			if err != nil {
+				t.Fatalf("Ready: %v", err)
+			}
+			if got != tc.want {
+				t.Errorf("readiness: got %q, want %q", got, tc.want)
+			}
+			if message != tc.wantMessage {
+				t.Errorf("message: got %q, want %q", message, tc.wantMessage)
+			}
+			if working != tc.wantWorking {
+				t.Errorf("working: got %v, want %v", working, tc.wantWorking)
+			}
+		})
+	}
+}
+
+func TestArtifactDigest(t *testing.T) {
+	for revision, want := range map[string]string{
+		"9.1.0@sha256:abc": "sha256:abc",
+		"sha256:abc":       "sha256:abc",
+	} {
+		if got := artifactDigest(revision); got != want {
+			t.Errorf("artifactDigest(%q): got %q, want %q", revision, got, want)
+		}
+	}
+}
+
+func TestAttemptedArtifact(t *testing.T) {
+	tests := []struct {
+		lastAttempted, revision string
+		want                    bool
+	}{
+		{"sha256:a", "9.1.0@sha256:a", true},
+		{"latest@sha256:a", "latest@sha256:a", true},
+		{"sha256:a", "sha256:a", true},
+		{"sha256:b", "latest@sha256:a", false},
+		{"sha256:b", "9.1.0@sha256:a", false},
+	}
+	for _, tc := range tests {
+		if got := attemptedArtifact(tc.lastAttempted, tc.revision); got != tc.want {
+			t.Errorf("attemptedArtifact(%q, %q): got %t, want %t", tc.lastAttempted, tc.revision, got, tc.want)
+		}
 	}
 }
